@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta http-equiv="Cache-Control" content="no-cache">
+<title>登录</title>
+<style>
+  :root {
+    --bg: #f3f0e8;
+    --paper: #fbf9f4;
+    --ink: #1d1b17;
+    --muted: #6f685e;
+    --line: #e3ddd2;
+    --long: #b4332a;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+  }
+  form {
+    width: min(360px, calc(100% - 32px));
+    background: var(--paper);
+    border: 1px solid var(--line);
+    padding: 28px 26px 24px;
+  }
+  h1 { margin: 0 0 6px; font-size: 18px; font-weight: 650; letter-spacing: 0.06em; }
+  p { margin: 0 0 22px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  input {
+    width: 100%;
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--ink);
+    font: inherit;
+    font-size: 15px;
+    padding: 10px 12px;
+  }
+  input:focus { outline: 1px solid var(--ink); }
+  button {
+    margin-top: 16px;
+    width: 100%;
+    border: 0;
+    background: var(--ink);
+    color: var(--paper);
+    font: inherit;
+    font-size: 14px;
+    letter-spacing: 0.08em;
+    padding: 10px 12px;
+    cursor: pointer;
+  }
+  button:disabled { cursor: wait; opacity: 0.7; }
+  .err { min-height: 18px; margin: 10px 0 0; color: var(--long); font-size: 12px; }
+</style>
+</head>
+<body>
+<form id="form">
+  <h1>登录</h1>
+  <p>输入密码后进入。解密需要几秒。</p>
+  <label for="password">密码</label>
+  <input id="password" type="password" autocomplete="current-password" autofocus required>
+  <div class="err" id="err"></div>
+  <button id="go" type="submit">进入</button>
+</form>
+<script src="boot.js?v=2"></script>
+<script>
+(function () {
+  var ITER = 200000;
+  var form = document.getElementById("form");
+  var input = document.getElementById("password");
+  var err = document.getElementById("err");
+  var button = document.getElementById("go");
+
+  function say(text) { err.textContent = text || ""; }
+
+  function dropWorker() {
+    if (!navigator.serviceWorker || !navigator.serviceWorker.getRegistrations) return Promise.resolve();
+    return Promise.race([
+      navigator.serviceWorker.getRegistrations().then(function (regs) {
+        return Promise.all(regs.map(function (reg) { return reg.unregister(); }));
+      }),
+      new Promise(function (resolve) { setTimeout(resolve, 800); })
+    ]).catch(function () {});
+  }
+
+  function readBody(res) {
+    if (!res.body || !res.body.getReader) return res.arrayBuffer();
+    var total = Number(res.headers.get("content-length")) || 0;
+    var reader = res.body.getReader();
+    var chunks = [];
+    var got = 0;
+    function pump() {
+      return reader.read().then(function (step) {
+        if (step.done) {
+          var out = new Uint8Array(got);
+          var offset = 0;
+          chunks.forEach(function (chunk) {
+            out.set(chunk, offset);
+            offset += chunk.length;
+          });
+          return out.buffer;
+        }
+        chunks.push(step.value);
+        got += step.value.length;
+        if (total) say("正在下载 " + Math.min(100, Math.floor(got * 100 / total)) + "%");
+        return pump();
+      });
+    }
+    return pump();
+  }
+
+  function openWith(password) {
+    if (!window.crypto || !crypto.subtle) return Promise.reject(new Error("这个浏览器打不开，请换 Chrome 或 Edge"));
+    if (!window.SD) return Promise.reject(new Error("页面脚本没载入，请刷新"));
+    say("正在下载…");
+    return fetch("vault.bin", { cache: "no-store" }).then(function (res) {
+      if (!res.ok) throw new Error("打不开页面数据");
+      return readBody(res);
+    }).then(function (buffer) {
+      var buf = new Uint8Array(buffer);
+      if (buf.length < 32 || new TextDecoder().decode(buf.slice(0, 4)) !== "SDV1") {
+        throw new Error("页面数据损坏");
+      }
+      say("正在解密…");
+      return new Promise(function (resolve) { setTimeout(resolve, 30); }).then(function () {
+        return crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+      }).then(function (keyMaterial) {
+        return crypto.subtle.deriveKey(
+          { name: "PBKDF2", salt: buf.slice(4, 20), iterations: ITER, hash: "SHA-256" },
+          keyMaterial,
+          { name: "AES-GCM", length: 256 },
+          false,
+          ["decrypt"]
+        );
+      }).then(function (key) {
+        return crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(20, 32) }, key, buf.slice(32)).catch(function () {
+          var wrong = new Error("密码不对");
+          wrong.code = "bad-password";
+          throw wrong;
+        });
+      });
+    }).then(function (plain) {
+      say("正在打开…");
+      var files = JSON.parse(new TextDecoder().decode(plain));
+      return SD.save(files).then(function () {
+        sessionStorage.setItem("sd-ok", "1");
+        SD.render("index.html", files);
+      });
+    });
+  }
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    button.disabled = true;
+    say("正在核对…");
+    dropWorker().then(function () {
+      return openWith(input.value);
+    }).catch(function (e) {
+      sessionStorage.removeItem("sd-ok");
+      button.disabled = false;
+      say(e && e.code === "bad-password" ? "密码不对" : ((e && e.message) || "没有打开"));
+    });
+  });
+
+  var params = new URLSearchParams(location.search);
+  if (params.get("out") === "1") {
+    sessionStorage.removeItem("sd-ok");
+    sessionStorage.removeItem("sd-key");
+    SD.clear();
+    history.replaceState(null, "", location.pathname);
+    return;
+  }
+  if (sessionStorage.getItem("sd-ok") === "1") {
+    button.disabled = true;
+    say("正在打开…");
+    var token = location.hash.replace(/^#/, "") || "index.html";
+    SD.load().then(function (files) {
+      if (!files) {
+        sessionStorage.removeItem("sd-ok");
+        button.disabled = false;
+        say("");
+        return;
+      }
+      SD.render(token, files);
+    });
+    return;
+  }
+  SD.clear();
+})();
+</script>
+</body>
+</html>
